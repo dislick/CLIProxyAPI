@@ -36,10 +36,37 @@ func validateAuthRoutingMetadata(auth *Auth) error {
 	return errReserve
 }
 
+// codexQuotaReserveRefreshInterval bounds how long a reserve block may rest on
+// a single quota observation. A blocked credential receives no requests, so its
+// snapshot cannot learn that upstream reset a window earlier than observed.
+const codexQuotaReserveRefreshInterval = time.Hour
+
 // codexQuotaReserveBlocks excludes a credential when any current base window
 // reaches its reserve. Expired windows stop blocking without changing the last
 // observation, allowing a real request to learn the new window after reset.
+// A block also lifts once its observation is older than the refresh interval,
+// so a request can refresh the snapshot; a still-reached reserve blocks again.
 func codexQuotaReserveBlocks(auth *Auth, now time.Time) (time.Time, bool) {
+	recoverAt, blocked := codexQuotaReserveWindowsBlock(auth, now)
+	if !blocked || auth.Quota.ObservedAt.IsZero() {
+		return recoverAt, blocked
+	}
+	if reserve, _ := AuthQuotaReservePercent(auth); reserve == 100 {
+		return recoverAt, blocked
+	}
+	refreshAt := auth.Quota.ObservedAt.Add(codexQuotaReserveRefreshInterval)
+	if !refreshAt.After(now) {
+		return time.Time{}, false
+	}
+	if recoverAt.IsZero() || refreshAt.Before(recoverAt) {
+		recoverAt = refreshAt
+	}
+	return recoverAt, true
+}
+
+// codexQuotaReserveWindowsBlock applies the reserve to the observed windows
+// alone, trusting the observation until the windows' own reset times.
+func codexQuotaReserveWindowsBlock(auth *Auth, now time.Time) (time.Time, bool) {
 	reserve, errReserve := AuthQuotaReservePercent(auth)
 	if errReserve != nil || reserve <= 0 {
 		return time.Time{}, false
