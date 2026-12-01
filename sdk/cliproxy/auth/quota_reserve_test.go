@@ -69,12 +69,12 @@ func TestQuotaReserveWaitsForAllBlockingWindows(t *testing.T) {
 		},
 	}}
 	for _, elapsed := range []time.Duration{0, time.Hour} {
-		reset, blocked := codexQuotaReserveBlocks(auth, now.Add(elapsed))
+		reset, blocked := codexQuotaReserveWindowsBlock(auth, now.Add(elapsed))
 		if !blocked || !reset.Equal(now.Add(24*time.Hour)) {
 			t.Fatalf("after %v: blocked = %v, reset = %v", elapsed, blocked, reset)
 		}
 	}
-	if _, blocked := codexQuotaReserveBlocks(auth, now.Add(24*time.Hour)); blocked {
+	if _, blocked := codexQuotaReserveWindowsBlock(auth, now.Add(24*time.Hour)); blocked {
 		t.Fatal("reserve still blocks after both windows reset")
 	}
 }
@@ -116,12 +116,16 @@ func TestQuotaReserveSchedulerSynchronizesChangedDeadline(t *testing.T) {
 			pick(now, credits.ID)
 			// An in-flight result for a adds a weekly block without changing the
 			// credential's blocked status. Both cached shards need its deadline.
+			// The new observation moves the deadline from the primary reset at
+			// +1h to its own refresh at +70m, past the stale +1h deadline.
 			updated := business.Clone()
 			updated.Generation++
+			updated.Quota.ObservedAt = now.Add(10 * time.Minute)
 			updated.Quota.Signals["X-Codex-Secondary-Used-Percent"] = "81"
 			scheduler.upsertAuthResultLocked(updated, []string{models[0]}, false, now.Add(10*time.Minute))
-			pick(now.Add(2*time.Hour), credits.ID)
-			pick(now.Add(24*time.Hour), business.ID)
+			pick(now.Add(65*time.Minute), credits.ID)
+			pick(now.Add(70*time.Minute), business.ID)
+			pick(now.Add(25*time.Hour), business.ID)
 		})
 	}
 }
@@ -210,4 +214,95 @@ func TestQuotaReserveRoutesAllModelsAndAffinityToFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestQuotaReserveRefreshesStaleObservation(t *testing.T) {
+	now := time.Unix(1790000000, 0)
+	for _, tc := range []struct {
+		name    string
+		signals map[string]string
+	}{
+		{name: "weekly reset days away", signals: map[string]string{
+			"X-Codex-Secondary-Used-Percent": "95", "X-Codex-Secondary-Reset-After-Seconds": "345600",
+		}},
+		{name: "unknown reset", signals: map[string]string{"X-Codex-Secondary-Used-Percent": "95"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := &Auth{Provider: "codex", Metadata: map[string]any{MetadataQuotaReservePercent: 10},
+				Quota: QuotaState{ObservedAt: now, Signals: tc.signals}}
+			for _, elapsed := range []time.Duration{0, 59 * time.Minute} {
+				recoverAt, blocked := codexQuotaReserveBlocks(auth, now.Add(elapsed))
+				if !blocked || !recoverAt.Equal(now.Add(codexQuotaReserveRefreshInterval)) {
+					t.Fatalf("after %v: blocked = %v, recoverAt = %v", elapsed, blocked, recoverAt)
+				}
+			}
+			if _, blocked := codexQuotaReserveBlocks(auth, now.Add(codexQuotaReserveRefreshInterval)); blocked {
+				t.Fatal("reserve still blocks on an observation older than the refresh interval")
+			}
+			// A fresh observation that still reaches the reserve blocks again.
+			auth.Quota.ObservedAt = now.Add(2 * time.Hour)
+			if _, blocked := codexQuotaReserveBlocks(auth, auth.Quota.ObservedAt); !blocked {
+				t.Fatal("fresh observation at the reserve does not block")
+			}
+		})
+	}
+}
+
+func TestQuotaReserveRefreshKeepsEarlierWindowReset(t *testing.T) {
+	now := time.Unix(1790000000, 0)
+	auth := &Auth{Provider: "codex", Metadata: map[string]any{MetadataQuotaReservePercent: 20}, Quota: QuotaState{
+		ObservedAt: now, Signals: map[string]string{"X-Codex-Primary-Used-Percent": "90", "X-Codex-Primary-Reset-After-Seconds": "600"},
+	}}
+	if recoverAt, blocked := codexQuotaReserveBlocks(auth, now); !blocked || !recoverAt.Equal(now.Add(10*time.Minute)) {
+		t.Fatalf("blocked = %v, recoverAt = %v, want window reset", blocked, recoverAt)
+	}
+}
+
+func TestQuotaReserveFullReserveIgnoresRefresh(t *testing.T) {
+	now := time.Unix(1790000000, 0)
+	auth := &Auth{Provider: "codex", Metadata: map[string]any{MetadataQuotaReservePercent: 100}, Quota: QuotaState{
+		ObservedAt: now, Signals: map[string]string{"X-Codex-Primary-Used-Percent": "0"},
+	}}
+	if _, blocked := codexQuotaReserveBlocks(auth, now.Add(24*time.Hour)); !blocked {
+		t.Fatal("full reserve lifted after the refresh interval")
+	}
+}
+
+func TestQuotaReserveResetQuotaClearsStaleObservation(t *testing.T) {
+	manager := NewManager(nil, &FillFirstSelector{}, nil)
+	manager.RegisterExecutor(&soonestResetExecutor{})
+	model := "gpt-reserve-reset"
+	business := &Auth{ID: "reserve-reset-business", Provider: "codex", Status: StatusActive,
+		Attributes: map[string]string{"priority": "100"}, Metadata: map[string]any{MetadataQuotaReservePercent: 20},
+		Quota: QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
+			"X-Codex-Secondary-Used-Percent": "95", "X-Codex-Secondary-Reset-After-Seconds": "345600",
+		}},
+	}
+	credits := &Auth{ID: "reserve-reset-credits", Provider: "codex", Status: StatusActive}
+	for _, auth := range []*Auth{business, credits} {
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatal(err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	}
+	pick := func(want string) {
+		t.Helper()
+		auth, _, err := manager.pickNext(context.Background(), "codex", model, cliproxyexecutor.Options{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth == nil || auth.ID != want {
+			t.Fatalf("pick = %v, want %s", auth, want)
+		}
+	}
+	pick(credits.ID)
+	updated, _, err := manager.ResetQuota(context.Background(), business.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Quota.Signals) != 0 || !updated.Quota.ObservedAt.IsZero() {
+		t.Fatalf("quota snapshot after reset = %+v, want cleared", updated.Quota)
+	}
+	pick(business.ID)
 }

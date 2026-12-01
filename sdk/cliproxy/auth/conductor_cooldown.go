@@ -1151,7 +1151,8 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
-// ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
+// ResetQuota clears quota/cooldown state and the passive quota snapshot for an
+// auth and resumes registry routing.
 func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
 	if m == nil {
 		return nil, nil, nil
@@ -1189,8 +1190,12 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		models = append(models, modelKey)
 		if state != nil {
 			resetModelState(state, now)
+			state.Quota.ClearObservationSignals()
 		}
 	}
+	// A manual reset also discards the passive quota snapshot. Otherwise a stale
+	// observation keeps blocking a Codex reserve, which no request can refresh.
+	auth.Quota.ClearObservationSignals()
 	if clearCooldownStateForAuth(auth, now) {
 		if len(models) == 0 {
 			models = append(models, registeredModels...)
