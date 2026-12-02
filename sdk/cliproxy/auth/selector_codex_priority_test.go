@@ -97,3 +97,28 @@ func TestCodexPreferHigherPriorityHonorsNeverRebind(t *testing.T) {
 		t.Fatalf("never-rebind moved the existing session: %v, %v", got, err)
 	}
 }
+
+func TestCodexPreferHigherPriorityHonorsPerModelNeverRebind(t *testing.T) {
+	selector := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{
+		Fallback: &FillFirstSelector{}, RebindOnModels: []string{"pinned-model"}, CodexPreferHigherPriority: true,
+	})
+	t.Cleanup(selector.Stop)
+	low := &Auth{ID: "low", Provider: "codex", Status: StatusActive}
+	high := &Auth{ID: "high", Provider: "codex", Status: StatusActive, Attributes: map[string]string{"priority": "100"}}
+	for _, tc := range []struct {
+		model string
+		want  string
+	}{
+		{model: "pinned-model", want: "low"},
+		{model: "other-model", want: "high"},
+	} {
+		opts := cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": []string{"per-model-" + tc.model}}}
+		if _, err := selector.Pick(context.Background(), "codex", tc.model, opts, []*Auth{low}); err != nil {
+			t.Fatal(err)
+		}
+		got, err := selector.Pick(context.Background(), "codex", tc.model, opts, []*Auth{low, high})
+		if err != nil || got == nil || got.ID != tc.want {
+			t.Fatalf("%s: pick = %v, %v; want %s", tc.model, got, err, tc.want)
+		}
+	}
+}
