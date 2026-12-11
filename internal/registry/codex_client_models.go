@@ -89,6 +89,12 @@ func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
+	if backfilled, added := backfillCodexForkClientModels(data); added {
+		if responsesLiteMap, thinkingLevelsMap, err = parseAndValidateCodexClientModelsJSON(backfilled); err != nil {
+			return false, fmt.Errorf("%s: backfill Codex client models: %w", source, err)
+		}
+		data = backfilled
+	}
 
 	cloned := append([]byte(nil), data...)
 	codexClientCatalogStore.mu.Lock()
