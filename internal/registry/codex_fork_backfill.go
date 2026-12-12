@@ -14,9 +14,10 @@ import (
 // or custom catalog that lacks one of these IDs gets the embedded entry added,
 // so the model survives catalog refreshes. Once the remote catalog carries the
 // model itself, its entry is used unchanged and the ID can be removed here.
-var codexForkBackfillModelIDs = []string{
-	"gpt-6.3-astra",
-}
+//
+// The list is empty while the official catalogs carry every model this fork
+// ships; gpt-6.3-astra was removed once upstream added it.
+var codexForkBackfillModelIDs []string
 
 var (
 	embeddedCodexBackfillOnce   sync.Once
