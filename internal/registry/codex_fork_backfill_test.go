@@ -8,7 +8,17 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
+// testCodexBackfillModelID is an embedded Codex model that the tests register
+// as a fork-backfill model, so the mechanism stays covered while the real list
+// is empty.
 const testCodexBackfillModelID = "gpt-6.3-astra"
+
+func useCodexBackfillModelForTest(t *testing.T) {
+	t.Helper()
+	original := codexForkBackfillModelIDs
+	codexForkBackfillModelIDs = []string{testCodexBackfillModelID}
+	t.Cleanup(func() { codexForkBackfillModelIDs = original })
+}
 
 func restoreModelsCatalogAfterTest(t *testing.T) {
 	t.Helper()
@@ -66,7 +76,8 @@ func TestEmbeddedCatalogsShipCodexBackfillModels(t *testing.T) {
 	if embedded == nil {
 		t.Fatal("embedded models catalog did not parse")
 	}
-	for _, id := range codexForkBackfillModelIDs {
+	// The test model must be embedded too, or the tests below prove nothing.
+	for _, id := range append([]string{testCodexBackfillModelID}, codexForkBackfillModelIDs...) {
 		for name, section := range map[string][]*ModelInfo{"codex-team": embedded.CodexTeam, "codex-plus": embedded.CodexPlus, "codex-pro": embedded.CodexPro} {
 			if _, model := findModelInfo(section, id); model == nil {
 				t.Errorf("embedded %s lacks backfill model %s", name, id)
@@ -85,6 +96,7 @@ func TestEmbeddedCatalogsShipCodexBackfillModels(t *testing.T) {
 
 func TestPublishCatalogBackfillsCodexForkModels(t *testing.T) {
 	restoreModelsCatalogAfterTest(t)
+	useCodexBackfillModelForTest(t)
 
 	remote, err := json.Marshal(embeddedModelsWithout(t, testCodexBackfillModelID))
 	if err != nil {
@@ -113,6 +125,7 @@ func TestPublishCatalogBackfillsCodexForkModels(t *testing.T) {
 
 func TestPublishCatalogKeepsRemoteCodexForkModelEntry(t *testing.T) {
 	restoreModelsCatalogAfterTest(t)
+	useCodexBackfillModelForTest(t)
 
 	var parsed staticModelsJSON
 	if err := json.Unmarshal(embeddedModelsJSON, &parsed); err != nil {
@@ -167,6 +180,7 @@ func codexClientCatalogWithout(t *testing.T, slug string) []byte {
 
 func TestLoadCodexClientModelsBackfillsCodexForkModels(t *testing.T) {
 	restoreCodexClientCatalogAfterTest(t)
+	useCodexBackfillModelForTest(t)
 
 	remote := codexClientCatalogWithout(t, testCodexBackfillModelID)
 	if _, err := loadCodexClientModelsFromBytes(remote, "test remote"); err != nil {
@@ -202,6 +216,7 @@ func TestLoadCodexClientModelsBackfillsCodexForkModels(t *testing.T) {
 
 func TestLoadCodexClientModelsKeepsRemoteCodexForkModelEntry(t *testing.T) {
 	restoreCodexClientCatalogAfterTest(t)
+	useCodexBackfillModelForTest(t)
 
 	if added := func() bool { _, ok := backfillCodexForkClientModels(embeddedCodexClientModelsJSON); return ok }(); added {
 		t.Fatal("backfill added a model to a catalog that already lists it")
