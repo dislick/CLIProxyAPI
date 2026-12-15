@@ -210,7 +210,7 @@ func (e authSelectionEligibility) allows(auth *Auth, model string) bool {
 	if e.requiredKind != "" && auth.AuthKind() != e.requiredKind {
 		return false
 	}
-	if e.credentialPolicy != "" && !credentialPolicyAllows(e.credentialPolicy, auth) {
+	if e.credentialPolicy != "" && !CredentialPolicyAllows(e.credentialPolicy, auth) {
 		return false
 	}
 	if e.disallowFreeAuth && isFreeCodexAuth(auth) {
@@ -654,6 +654,12 @@ func (m *Manager) resolveMarkResultModelKeyLocked(auth *Auth, modelKey, routeMod
 	if authTarget := authoritativeTargets[lookupKey]; authTarget != "" {
 		return authTarget
 	}
+	if m.usesPublishedModelRoutes(auth) {
+		key := PublishedFeedbackModel(auth.Provider, canonicalModel, auth.ModelStates, supportedModels, func(info *registry.ModelInfo) (string, string) { return info.SourceModelID, info.MetadataModelID })
+		if !sameCanonicalModelKey(key, canonicalModel) {
+			return key
+		}
+	}
 	targetKey := routeToTarget[lookupKey]
 	if targetKey == "" && !isCopilotAuth(auth) && !m.usesPublishedModelRoutes(auth) {
 		targetKey = m.selectionModelKeyForAuth(auth, canonicalModel)
@@ -766,7 +772,7 @@ func mergeOrSetModelState(auth *Auth, targetKey string, state *ModelState) {
 	auth.ModelStates[targetKey] = state.Clone()
 }
 
-func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, table *oauthModelAliasTable) {
+func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, table *OAuthModelAliasTable) {
 	if m == nil {
 		return
 	}
@@ -774,7 +780,7 @@ func (m *Manager) publishOAuthModelAliasAndReconcileStates(ctx context.Context, 
 		ctx = context.Background()
 	}
 	if table == nil {
-		table = &oauthModelAliasTable{}
+		table = &OAuthModelAliasTable{}
 	}
 
 	globalReg := registry.GetGlobalRegistry()
@@ -1089,6 +1095,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 	cooldownCount := 0
 	unauthorizedCount := 0
 	var earliest time.Time
+	var blockingReasons CredentialBlockingSummary
 	for _, candidate := range auths {
 		checkModel := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, clientHeaders...)
@@ -1099,6 +1106,9 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 		}
 		if reason == blockReasonCooldown {
 			cooldownCount++
+		}
+		if reason != blockReasonDisabled {
+			blockingReasons.RecordCandidate(ctx, candidate, checkModel, now, clientHeaders...)
 		}
 		if reason != blockReasonDisabled && next.After(now) && (earliest.IsZero() || next.Before(earliest)) {
 			earliest = next
@@ -1139,7 +1149,7 @@ func (m *Manager) availableAuthsForRouteModelForRequest(ctx context.Context, aut
 				HTTPStatus: http.StatusServiceUnavailable,
 			}, terminalCause)
 		}
-		return nil, newAuthUnavailableErrorWithCause(earliest, now, lastCandidateErr)
+		return nil, newAuthUnavailableErrorWithCauseAndSummary(earliest, now, lastCandidateErr, blockingReasons.BlockingSummary())
 	}
 
 	return availableAuthsFromPriorityBuckets(availableByPriority, allPriorities), nil
@@ -1365,7 +1375,8 @@ func schedulerAttributeSensitive(key string) bool {
 	return false
 }
 
-func schedulerSafeAttributes(src map[string]string) map[string]string {
+// SchedulerSafeAttributes copies the credential attributes exposed to scheduling plugins.
+func SchedulerSafeAttributes(src map[string]string) map[string]string {
 	if len(src) == 0 {
 		return nil
 	}
@@ -1421,7 +1432,7 @@ func schedulerAuthCandidates(auths []*Auth) []pluginapi.SchedulerAuthCandidate {
 			Provider:   strings.ToLower(strings.TrimSpace(auth.Provider)),
 			Priority:   authPriority(auth),
 			Status:     string(auth.Status),
-			Attributes: schedulerSafeAttributes(auth.Attributes),
+			Attributes: SchedulerSafeAttributes(auth.Attributes),
 		})
 	}
 	return out
@@ -1746,14 +1757,24 @@ func (m *Manager) retrySettings() (int, int, time.Duration) {
 	return int(m.requestRetry.Load()), int(m.maxRetryCredentials.Load()), time.Duration(m.maxRetryInterval.Load())
 }
 
-func effectiveRequestRetryLimit(auth *Auth, defaultRetry int) int {
-	if defaultRetry < 0 {
-		defaultRetry = 0
+// RequestRetrySource supplies a parsed override from a credential or a scheduler index.
+type RequestRetrySource interface {
+	RequestRetryOverride() (int, bool)
+}
+
+// EffectiveRequestRetryLimit returns a credential override or the nonnegative request default.
+func EffectiveRequestRetryLimit(auth RequestRetrySource, defaultRetry int) int {
+	if auth != nil {
+		if override, ok := auth.RequestRetryOverride(); ok {
+			return override
+		}
 	}
-	if override, ok := auth.RequestRetryOverride(); ok {
-		return override
-	}
-	return defaultRetry
+	return max(defaultRetry, 0)
+}
+
+// RequestRetryRoundAllowed admits the initial request and the configured retry rounds.
+func RequestRetryRoundAllowed(auth RequestRetrySource, round, defaultRetry int) bool {
+	return round <= 0 || round <= EffectiveRequestRetryLimit(auth, defaultRetry)
 }
 
 func (m *Manager) requestRetryRoundExclusions(retryRound int, defaultRequestRetry int) map[string]struct{} {
@@ -1770,7 +1791,7 @@ func (m *Manager) requestRetryRoundExclusions(retryRound int, defaultRequestRetr
 		if auth == nil || strings.TrimSpace(auth.ID) == "" {
 			continue
 		}
-		if effectiveRequestRetryLimit(auth, defaultRequestRetry) < retryRound {
+		if !RequestRetryRoundAllowed(auth, retryRound, defaultRequestRetry) {
 			excluded[auth.ID] = struct{}{}
 		}
 	}
@@ -1790,7 +1811,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 		return false, time.Time{}
 	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-		return credentialRetryRoundStateEligible(auth.LastError, true), next
+		return CredentialRetryRoundStateEligible(auth.LastError, true), next
 	}
 
 	modelKey := canonicalModelLookupKey(model)
@@ -1808,7 +1829,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 				continue
 			}
 			matchedBlocked = true
-			if stateNext.IsZero() || !credentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded) {
+			if stateNext.IsZero() || !CredentialRetryRoundStateEligible(state.LastError, state.Quota.Exceeded) {
 				return false, time.Time{}
 			}
 		}
@@ -1816,7 +1837,7 @@ func retryRoundAvailabilityForAuthForRequest(ctx context.Context, auth *Auth, mo
 			return true, next
 		}
 	}
-	if !credentialRetryRoundStateEligible(auth.LastError, auth.Quota.Exceeded) {
+	if !CredentialRetryRoundStateEligible(auth.LastError, auth.Quota.Exceeded) {
 		return false, time.Time{}
 	}
 	return true, next
@@ -1865,7 +1886,9 @@ func hasTransientZeroWaitEligibility(auth *Auth, model string) bool {
 	return isTransientRateLimitResultError(auth.LastError)
 }
 
-func credentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool {
+// CredentialRetryRoundStateEligible reports whether a cooling credential or model
+// can be retried in a later request round.
+func CredentialRetryRoundStateEligible(lastErr *Error, quotaExceeded bool) bool {
 	if lastErr == nil {
 		return quotaExceeded
 	}
@@ -1923,7 +1946,7 @@ func (m *Manager) closestCooldownWaitWithAttemptedForRequest(ctx context.Context
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
 			continue
 		}
-		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
+		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
 		if attempt >= effectiveRetry {
 			continue
 		}
@@ -2028,7 +2051,7 @@ func (m *Manager) retryAllowedForRequest(ctx context.Context, attempt int, provi
 		if model != "" && !m.authSupportsRouteModel(registryRef, auth, model) {
 			continue
 		}
-		effectiveRetry := effectiveRequestRetryLimit(auth, defaultRequestRetry)
+		effectiveRetry := EffectiveRequestRetryLimit(auth, defaultRequestRetry)
 		if attempt >= effectiveRetry {
 			continue
 		}
@@ -2184,13 +2207,7 @@ func (m *Manager) observeHomeRetryLimit(auth *Auth, selection *HomeDispatchSelec
 	if auth == nil {
 		return
 	}
-	limit := int(m.requestRetry.Load())
-	if override, ok := auth.RequestRetryOverride(); ok {
-		limit = override
-	}
-	if limit < 0 {
-		limit = 0
-	}
+	limit := EffectiveRequestRetryLimit(auth, int(m.requestRetry.Load()))
 	if *retryLimit < 0 || limit > *retryLimit {
 		*retryLimit = limit
 	}
@@ -2911,8 +2928,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if m != nil && m.HomeEnabled() {
 		return nil, &Error{Code: "home_unavailable", Message: "legacy auth selection is unavailable while Home is enabled", HTTPStatus: http.StatusServiceUnavailable}
 	}
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if ctx == nil {
@@ -2923,7 +2940,7 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 	if errPick != nil {
 		return nil, unwrapExecutionBoundaryError(errPick)
 	}
-	if selected == nil || !credentialPolicyAllows(policy, selected) {
+	if selected == nil || !CredentialPolicyAllows(policy, selected) {
 		return nil, &Error{Code: "auth_not_found", Message: "selector returned no eligible auth"}
 	}
 	if m.HomeEnabled() {
@@ -2934,8 +2951,8 @@ func (m *Manager) SelectAuthWithCredentialPolicy(ctx context.Context, provider, 
 
 // SelectHomeAuthWithCredentialPolicy selects a policy-constrained Home dispatch while retaining its execution scope.
 func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provider, model, policy string, opts cliproxyexecutor.Options) (*HomeDispatchSelection, error) {
-	policy = normalizeCredentialPolicy(policy)
-	if policy == "" {
+	policy, valid := NormalizeCredentialPolicy(policy)
+	if !valid || policy == "" {
 		return nil, &Error{Code: "invalid_credential_policy", Message: "credential policy is invalid", HTTPStatus: http.StatusBadRequest}
 	}
 	if m == nil || !m.HomeEnabled() {
@@ -2955,7 +2972,7 @@ func (m *Manager) SelectHomeAuthWithCredentialPolicy(ctx context.Context, provid
 			return nil, errSelection
 		}
 		providerMatches := strings.TrimSpace(provider) == "" || strings.EqualFold(strings.TrimSpace(selection.Provider), strings.TrimSpace(provider))
-		policyMatches := credentialPolicyAllows(policy, selection.Auth)
+		policyMatches := CredentialPolicyAllows(policy, selection.Auth)
 		if providerMatches && policyMatches {
 			return selection, nil
 		}
