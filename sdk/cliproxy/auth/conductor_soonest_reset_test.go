@@ -13,6 +13,7 @@ import (
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -346,6 +347,59 @@ func TestManagerSoonestResetNonObservingSelectionsPreserveExistingBinding(t *tes
 				}
 			})
 		}
+	}
+}
+
+// A selection that cannot observe quota creates no binding, so a plugin binding
+// advisor is only consulted by the request that will actually bind.
+func TestManagerSoonestResetNonObservingSelectionsSkipBindingAdvisor(t *testing.T) {
+	for _, lcp := range []bool{false, true} {
+		t.Run(strconv.FormatBool(lcp), func(t *testing.T) {
+			ids := []string{"soonest-reset-advisor-a", "soonest-reset-advisor-b"}
+			affinity := NewSessionAffinitySelector(&SoonestResetSelector{})
+			t.Cleanup(affinity.Stop)
+			manager := NewManager(nil, affinity, nil)
+			manager.RegisterExecutor(&soonestResetExecutor{})
+			const model = "gpt-soonest-reset-advisor"
+			for _, id := range ids {
+				if _, err := manager.Register(context.Background(), &Auth{ID: id, Provider: "codex", Status: StatusActive, Metadata: map[string]any{"access_token": id}}); err != nil {
+					t.Fatal(err)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, "codex", []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+			advisor := &testBindingAdvisorScheduler{
+				advisorActive: true,
+				advise: func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
+					return pluginapi.SchedulerPickResponse{Handled: true, AuthID: ids[1]}, true, nil
+				},
+			}
+			manager.SetPluginScheduler(advisor)
+			options := func() cliproxyexecutor.Options {
+				if !lcp {
+					return cliproxyexecutor.Options{Headers: http.Header{"X-Session-Id": []string{"advisor-preflight"}}}
+				}
+				return cliproxyexecutor.Options{
+					SourceFormat:    sdktranslator.FormatOpenAI,
+					OriginalRequest: []byte(`{"messages":[{"role":"user","content":"advisor-preflight"}]}`),
+					Metadata:        map[string]any{cliproxyexecutor.CallerScopeMetadataKey: "advisor-preflight"},
+				}
+			}
+			if _, err := manager.SelectAuthExcluding(context.Background(), "codex", model, options(), nil); err != nil {
+				t.Fatal(err)
+			}
+			if advisor.advisorCalls != 0 {
+				t.Fatalf("non-observing selection consulted the binding advisor %d times", advisor.advisorCalls)
+			}
+			// The preflight left no binding, so the real selection still asks the advisor.
+			selected, _, err := manager.pickNext(context.Background(), "codex", model, options(), nil)
+			if err != nil || selected == nil || selected.ID != ids[1] {
+				t.Fatalf("pickNext = (%v, %v), want advised %s", selected, err, ids[1])
+			}
+			if advisor.advisorCalls != 1 {
+				t.Fatalf("binding selection consulted the advisor %d times, want 1", advisor.advisorCalls)
+			}
+		})
 	}
 }
 
