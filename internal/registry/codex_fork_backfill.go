@@ -68,7 +68,7 @@ func backfillCodexForkSection(models, embedded []*ModelInfo) []*ModelInfo {
 		}
 		for _, model := range embedded {
 			if model != nil && strings.ToLower(strings.TrimSpace(model.ID)) == key {
-				missing = append(missing, cloneModelInfo(model))
+				missing = append(missing, CloneModelInfo(model))
 				break
 			}
 		}
